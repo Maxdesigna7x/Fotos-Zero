@@ -16,6 +16,7 @@ struct Viewer {
     trashed: Option<trash::TrashItem>,
     last_click: Option<(Instant, i32, i32)>,
     controls: Controls,
+    overlay_timer: OverlayTimer,
     hover: Option<&'static str>,
     paths: Vec<PathBuf>,
     index: usize,
@@ -67,6 +68,7 @@ impl Viewer {
             trashed: None,
             last_click: None,
             controls: Controls::default(),
+            overlay_timer: OverlayTimer::default(),
             hover: None,
             paths: vec![],
             index: 0,
@@ -167,6 +169,7 @@ impl Viewer {
             | "replace" | "meta" | "layout"
                 if last != id =>
             {
+                self.overlay_timer.show(u);
                 self.menu = id
             }
             "discard-now" => {
@@ -409,6 +412,21 @@ impl App for Viewer {
         u.dirty()
     }
     fn input(&mut self, u: &mut Ui, e: Input) {
+        match &e {
+            Input::PointerLeave => {
+                self.overlay_timer.hide(u);
+                if matches!(self.menu, "menu" | "zoom" | "meta") {
+                    self.menu = "";
+                    u.dirty();
+                }
+                self.hover = None;
+                self.edit.moving = None;
+                self.drag = None;
+                return;
+            }
+            Input::Motion | Input::Button(..) | Input::Wheel(_) => self.overlay_timer.show(u),
+            _ => {}
+        }
         if matches!(e, Input::Motion) && self.drag.is_none() && !self.full {
             let hover = self.controls.hit(u.cursor);
             if hover == self.hover {
@@ -643,6 +661,14 @@ impl App for Viewer {
         }
     }
     fn tick(&mut self, u: &mut Ui, now: Instant, fds: &mut Vec<libc::pollfd>) -> Instant {
+        let mut deadline = now + Duration::from_secs(3600);
+        if self.drag.is_none() {
+            deadline = self.overlay_timer.tick(u, now, deadline);
+            if !self.overlay_timer.visible() && matches!(self.menu, "menu" | "zoom" | "meta") {
+                self.menu = "";
+                u.dirty();
+            }
+        }
         self.scaler.poll(u, fds);
         while let Ok((path, data, list)) = self.receiver.try_recv() {
             if self.paths.get(self.index) != Some(&path) {
@@ -670,7 +696,7 @@ impl App for Viewer {
             && self.crop.is_none()
         {
             if now < self.next {
-                return self.next;
+                return deadline.min(self.next);
             }
             match stream.try_recv() {
                 Ok(Ok(frame)) => {
@@ -678,7 +704,7 @@ impl App for Viewer {
                     p.frames[0] = frame;
                     self.scaler.clear();
                     u.dirty();
-                    return self.next;
+                    return deadline.min(self.next);
                 }
                 Err(mpsc::TryRecvError::Empty) => return now + Duration::from_millis(4),
                 Ok(Err(e)) => {
@@ -689,7 +715,7 @@ impl App for Viewer {
                 Err(_) => p.stream = None,
             }
         }
-        now + Duration::from_secs(3600)
+        deadline
     }
     fn draw(&mut self, u: &Ui, c: &mut Canvas, _: usize, _: bool) {
         let (w, h) = (c.w, c.h);
@@ -706,6 +732,11 @@ impl App for Viewer {
         } else {
             String::new()
         };
+        let show = self.overlay_timer.visible()
+            || !self.menu.is_empty()
+            || self.crop.is_some()
+            || self.pic.is_none()
+            || !self.error.is_empty();
         let b = &mut self.controls;
         b.clear();
         if let Some(pic) = &self.pic {
@@ -770,7 +801,7 @@ impl App for Viewer {
                     };
                     b.button(u, c, Rect(r.0 + cell * i as i32, r.1, cell, 46), id, text)
                 }
-            } else if width < 202 && (!self.full || u.cursor.1 > h - 85) {
+            } else if show && width < 202 {
                 let left = (width - 72) / 2;
                 overlay(c, Rect(left, h - 80, 72, 72), 12, 0, 165);
                 for (i, id) in ["prev", "next", "zoom-in", "zoom"].into_iter().enumerate() {
@@ -783,7 +814,7 @@ impl App for Viewer {
                         "",
                     );
                 }
-            } else if !self.full || u.cursor.1 > h - 85 {
+            } else if show {
                 overlay(c, Rect(18, h - 63, 86, 46), 12, 0, 165);
                 b.button(u, c, Rect(19, h - 63, 42, 46), "prev", "");
                 b.button(u, c, Rect(61, h - 63, 42, 46), "next", "");
@@ -794,7 +825,7 @@ impl App for Viewer {
         } else if !self.busy {
             empty(b, u, c, "Fotos Zero", "Abre una imagen o arrástrala aquí")
         }
-        if !self.full || u.cursor.1 >= 0 && u.cursor.1 < 46 {
+        if show {
             b.header(
                 u,
                 c,
@@ -967,7 +998,7 @@ mod ui;
 fn controls_and_navigation() {
     let dir = tempfile::tempdir().unwrap();
     for file in ["a.png", "b.png"] {
-        DynamicImage::new_rgb8(900, 600)
+        image::RgbImage::from_pixel(900, 600, image::Rgb([255u8; 3]))
             .save(dir.path().join(file))
             .unwrap()
     }
@@ -982,6 +1013,24 @@ fn controls_and_navigation() {
         }
     };
     wait(&mut v, &mut u);
+    u.cursor = (30, 340);
+    v.input(&mut u, Input::Motion);
+    ui::draw(&mut v, &u);
+    let view = v.view;
+    let now = Instant::now();
+    let until = v.tick(&mut u, now, &mut vec![]);
+    assert!(until > now);
+    v.tick(&mut u, until, &mut vec![]);
+    ui::draw(&mut v, &u);
+    assert!(v.controls.0.is_empty());
+    assert_eq!(view, v.view);
+    v.input(&mut u, Input::Motion);
+    ui::draw(&mut v, &u);
+    assert_eq!(v.controls.hit(u.cursor), Some("prev"));
+    v.input(&mut u, Input::PointerLeave);
+    ui::draw(&mut v, &u);
+    assert!(v.controls.0.is_empty());
+    v.input(&mut u, Input::Motion);
     ui::draw(&mut v, &u);
     v.input(&mut u, Input::Key(106, String::new()));
     wait(&mut v, &mut u);
