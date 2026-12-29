@@ -491,10 +491,7 @@ impl App for Viewer {
                 }
                 if let Some(id) = hit {
                     if id == "meta" && self.menu.is_empty() {
-                        self.edit.selected = Some(
-                            self.offset
-                                + ((y - if self.full { 18 } else { 64 }) / 60).max(0) as usize,
-                        );
+                        self.edit.selected = Some(self.offset + ((y - 64) / 60).max(0) as usize);
                     } else if self.menu != "meta" {
                         self.edit.selected = None
                     }
@@ -719,14 +716,13 @@ impl App for Viewer {
     }
     fn draw(&mut self, u: &Ui, c: &mut Canvas, _: usize, _: bool) {
         let (w, h) = (c.w, c.h);
-        let bar = if self.full { 0 } else { 46 };
         let width = w - if self.info && self.pic.is_some() {
             240
         } else {
             0
         };
         c.rect(Rect(0, 0, w, h), BG_PHOTO);
-        self.image(c, Rect(0, bar, width, h - bar));
+        self.image(c, Rect(0, 0, width, h));
         let current = if self.menu == "zoom" {
             format!("Zoom actual   {:.0} %", self.scale() * 100.)
         } else {
@@ -741,14 +737,12 @@ impl App for Viewer {
         b.clear();
         if let Some(pic) = &self.pic {
             if self.info {
-                c.rect(Rect(width, bar, 240, h - bar), 0x262626);
-                self.offset = self.offset.min(
-                    pic.meta
-                        .len()
-                        .saturating_sub(((h - bar - 20) / 60) as usize),
-                );
+                c.rect(Rect(width, 0, 240, h), 0x262626);
+                self.offset = self
+                    .offset
+                    .min(pic.meta.len().saturating_sub(((h - 66) / 60) as usize));
                 for (i, (key, value)) in pic.meta.iter().enumerate().skip(self.offset) {
-                    let y = bar + 18 + ((i - self.offset) * 60) as i32;
+                    let y = 64 + ((i - self.offset) * 60) as i32;
                     if y + 54 > h {
                         break;
                     }
@@ -826,17 +820,10 @@ impl App for Viewer {
             empty(b, u, c, "Fotos Zero", "Abre una imagen o arrástrala aquí")
         }
         if show {
-            b.header(
-                u,
-                c,
-                true,
-                &self
-                    .paths
-                    .get(self.index)
-                    .map(|p| title(p))
-                    .unwrap_or_else(|| "Fotos Zero".into()),
-                self.full,
-            )
+            if self.crop.is_none() && !self.full {
+                b.0.push((Rect(0, 0, w, 49), "move"));
+            }
+            b.header(u, c, self.full);
         }
         if !self.error.is_empty() {
             c.rounded(Rect(12, 54, w - 24, 38), 10, 0x753b34);
@@ -1017,6 +1004,13 @@ fn controls_and_navigation() {
     v.input(&mut u, Input::Motion);
     ui::draw(&mut v, &u);
     let view = v.view;
+    assert_eq!(view.1, (u.height - view.3) / 2);
+    let width = u.width;
+    u.width = 585;
+    ui::draw(&mut v, &u);
+    assert_eq!(v.view, Rect(0, 0, u.width, u.height));
+    u.width = width;
+    ui::draw(&mut v, &u);
     let now = Instant::now();
     let until = v.tick(&mut u, now, &mut vec![]);
     assert!(until > now);
@@ -1052,7 +1046,9 @@ fn controls_and_navigation() {
     u.width = 320;
     u.height = 260;
     ui::draw(&mut v, &u);
-    for key in ["prev", "next", "zoom-in", "zoom"] {
+    for key in [
+        "prev", "next", "zoom-in", "zoom", "full", "crop", "info", "menu", "min", "max", "close",
+    ] {
         let r = v.controls.0.iter().find(|(_, id)| *id == key).unwrap().0;
         assert_eq!(v.controls.hit(r.mid()), Some(key));
     }

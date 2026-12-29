@@ -100,9 +100,8 @@ impl Sizing {
             (u.width as f64 * u.height as f64 / (w * h)).sqrt()
         };
         let scale = factor.min((mw - 20) as f64 / w).min((mh - 105) as f64 / h);
-        let bar = if video { 0 } else { 46 };
         u.width = ((w * scale).round() as i32).clamp(u.min.0, 8192);
-        u.height = ((h * scale).round() as i32 + bar).clamp(u.min.1, 8192);
+        u.height = ((h * scale).round() as i32).clamp(u.min.1, 8192);
         u.dirty()
     }
 }

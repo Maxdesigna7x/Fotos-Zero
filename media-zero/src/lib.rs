@@ -156,51 +156,24 @@ impl Controls {
             _ => c.center(r, s, 217, WHITE),
         }
     }
-    pub fn header(&mut self, u: &Ui, c: &mut Canvas, photo: bool, name: &str, full: bool) {
-        let w = c.w;
-        self.0.push((Rect(0, 0, w, 46), "move"));
-        if photo {
-            if full {
-                overlay(c, Rect(0, 0, w, 46), 0, 0, 155)
-            } else {
-                c.rect(Rect(0, 0, w, 46), PANEL)
+    pub fn header(&mut self, u: &Ui, c: &mut Canvas, full: bool) {
+        let left = Rect(18, 9, 42, 40);
+        overlay(c, left, 12, 0, 165);
+        self.button(u, c, left, "full", if full { "exit-full" } else { "" });
+
+        let mut right = c.w - 18;
+        let window = ["close", "max", "min"];
+        let tools = ["menu", "info", "crop"];
+        for group in [window, tools] {
+            if full && group == window {
+                continue;
             }
-            c.center(
-                Rect(50, 0, w - if full { 166 } else { 265 }, 46),
-                name,
-                217,
-                WHITE,
-            )
-        }
-        self.button(
-            u,
-            c,
-            Rect(7, 5, 36, 36),
-            "full",
-            if full { "exit-full" } else { "" },
-        );
-        let ids = if full {
-            &["menu"][..]
-        } else {
-            &["close", "max", "min", "menu"][..]
-        };
-        for (i, id) in ids.iter().enumerate() {
-            let x = w - 42 - 36 * i as i32;
-            if photo && !full && *id != "menu" {
-                c.rounded(Rect(x + 5, 10, 26, 26), 13, SURFACE)
+            right -= 108;
+            overlay(c, Rect(right, 9, 108, 40), 12, 0, 165);
+            for (i, id) in group.into_iter().rev().enumerate() {
+                self.button(u, c, Rect(right + 36 * i as i32, 9, 36, 40), id, "");
             }
-            self.button(u, c, Rect(x, 5, 36, 36), id, "")
-        }
-        if photo {
-            for (i, id) in ["info", "crop"].iter().enumerate() {
-                self.button(
-                    u,
-                    c,
-                    Rect(w - 42 - 36 * (i + ids.len()) as i32, 5, 36, 36),
-                    id,
-                    "",
-                )
-            }
+            right -= 10;
         }
     }
     pub fn menu(
