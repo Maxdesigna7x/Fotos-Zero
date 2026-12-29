@@ -104,6 +104,7 @@ pub enum Action {
     #[default]
     None,
     Move,
+    DragWindow,
     Max,
     Fullscreen(bool),
     Raise,
@@ -282,6 +283,13 @@ impl Window {
     fn action(&mut self, q: &Q) {
         let Some(top) = self.top.as_ref() else { return };
         match std::mem::take(&mut self.app.action) {
+            // A drag past the movement threshold cannot be a title-bar double click.
+            Action::DragWindow => {
+                self.last_move = None;
+                if let Some(seat) = &self.seat {
+                    top._move(seat, self.event_serial);
+                }
+            }
             Action::Move => {
                 if self
                     .last_move

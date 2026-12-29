@@ -18,9 +18,9 @@ cargo build --release --locked
 ./target/release/fotos-zero "/ruta/foto.jpg"
 ```
 
-El visor abre con la información oculta. La foto ocupa toda el área disponible y los controles flotan sobre ella en grupos translúcidos. Arrastra el espacio libre entre los controles superiores para mover la ventana. La imagen completa ajustada al área disponible es el límite inferior de zoom. La lupa amplía la imagen y la flecha abre los porcentajes y muestra el zoom actual.
+El visor abre con la información oculta. La foto ocupa toda el área disponible y los controles flotan sobre ella en grupos translúcidos. La imagen completa ajustada al área disponible es el límite inferior de zoom. La lupa amplía la imagen y la flecha abre los porcentajes y muestra el zoom actual.
 
-Con una ruta se explora su carpeta. Con varias se conserva el orden de selección. También admite URI locales y archivos arrastrados. En la vista ajustada se puede arrastrar el archivo hacia otra aplicación.
+Con una ruta se explora su carpeta. Con varias se conserva el orden de selección. También admite URI locales y archivos arrastrados.
 
 ## Controles
 
@@ -30,6 +30,7 @@ Con una ruta se explora su carpeta. Con varias se conserva el orden de selecció
 | Cambiar de imagen | ← →, Re Pág / Av Pág, Inicio / Fin |
 | Ver propiedades, EXIF y carpeta | I y rueda sobre el panel |
 | Zoom, ajustar, 100 % | Rueda o + y −, 0, 1 |
+| Mover la ventana | Arrastrar la foto con el zoom mínimo |
 | Mover la ampliación | Arrastrar o flechas. Ctrl+flecha conserva la navegación |
 | Girar | R o Mayús+R |
 | Recortar | E, arrastrar el área o sus esquinas, Intro para aplicar |

@@ -454,12 +454,12 @@ impl App for Viewer {
                             edit::constrained(self.view, (a, b), (x, y), self.edit.ratio)
                         }
                     } else if self.zoom == 0. {
-                        if (x - a).abs() + (y - b).abs() > 8
-                            && let Some(path) = self.paths.get(self.index)
-                            && let Ok(uri) = Url::from_file_path(path)
-                        {
+                        if (x - a).abs() + (y - b).abs() > 8 {
                             self.drag = None;
-                            u.action = Action::DragFile(uri.into());
+                            self.last_click = None;
+                            if !self.full {
+                                u.action = Action::DragWindow;
+                            }
                         }
                     } else {
                         self.pan.0 += x - a;
@@ -820,7 +820,7 @@ impl App for Viewer {
             empty(b, u, c, "Fotos Zero", "Abre una imagen o arrástrala aquí")
         }
         if show {
-            if self.crop.is_none() && !self.full {
+            if self.crop.is_none() && self.zoom == 0. && !self.full {
                 b.0.push((Rect(0, 0, w, 49), "move"));
             }
             b.header(u, c, self.full);
@@ -1037,6 +1037,31 @@ fn controls_and_navigation() {
     }
     assert_eq!(v.zoom, 0.);
     assert_eq!(v.view.2, u.width);
+    u.cursor = v.view.mid();
+    v.input(&mut u, Input::Button(272, true));
+    u.cursor.0 += 2;
+    v.input(&mut u, Input::Motion);
+    assert!(matches!(u.action, Action::None));
+    u.cursor.0 += 20;
+    v.input(&mut u, Input::Motion);
+    assert!(matches!(u.action, Action::DragWindow));
+    assert!(v.last_click.is_none());
+    assert_eq!(v.pan, (0, 0));
+    v.input(&mut u, Input::Button(272, false));
+
+    u.action = Action::None;
+    u.cursor = v.view.mid();
+    v.action(&mut u, "100").unwrap();
+    ui::draw(&mut v, &u);
+    u.cursor = (100, 30);
+    let pan = v.pan;
+    v.input(&mut u, Input::Button(272, true));
+    u.cursor = (125, 45);
+    v.input(&mut u, Input::Motion);
+    assert_eq!(v.pan, (pan.0 + 25, pan.1 + 15));
+    assert!(matches!(u.action, Action::None));
+    v.input(&mut u, Input::Button(272, false));
+
     v.zoom = 0.01;
     v.pan = (45, -29);
     ui::draw(&mut v, &u);
