@@ -8,7 +8,7 @@ use files::*;
 use image::{DynamicImage, GenericImageView};
 use media_zero::*;
 use std::sync::mpsc;
-const BG_PHOTO: u32 = 0x232327;
+const BG_PHOTO: u32 = 0xff000000;
 type Loaded = (PathBuf, Result<Picture, String>, Option<Vec<PathBuf>>);
 struct Viewer {
     layout: print::Layout,

@@ -48,7 +48,7 @@ fn pixel(p: &[u8], n: usize) -> u32 {
     if n == 3 || p[3] == 255 {
         val
     } else {
-        mix(0xff232327, val, p[3] as u32)
+        mix(crate::BG_PHOTO, val, p[3] as u32)
     }
 }
 fn refine(job: &Work) -> Option<Vec<u32>> {
