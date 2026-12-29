@@ -752,7 +752,8 @@ impl App for Viewer {
                         }
                     }
                 }
-                let r = Rect(w / 2 - 181, h - 62, 362, 46);
+                let cell = 120.min((w - 12) / 3);
+                let r = Rect((w - 3 * cell) / 2, h - 62, 3 * cell, 46);
                 overlay(c, r, 12, 0, 170);
                 for (i, (id, t)) in [
                     ("cancel", "Cancelar"),
@@ -762,7 +763,25 @@ impl App for Viewer {
                 .iter()
                 .enumerate()
                 {
-                    b.button(u, c, Rect(r.0 + 120 * i as i32, r.1, 120, 46), id, t)
+                    let text = match *id {
+                        "edit" if cell < 120 => "Editar",
+                        "save" if cell < 120 => "Guardar",
+                        _ => t,
+                    };
+                    b.button(u, c, Rect(r.0 + cell * i as i32, r.1, cell, 46), id, text)
+                }
+            } else if width < 202 && (!self.full || u.cursor.1 > h - 85) {
+                let left = (width - 72) / 2;
+                overlay(c, Rect(left, h - 80, 72, 72), 12, 0, 165);
+                for (i, id) in ["prev", "next", "zoom-in", "zoom"].into_iter().enumerate() {
+                    let i = i as i32;
+                    b.button(
+                        u,
+                        c,
+                        Rect(left + i % 2 * 36, h - 80 + i / 2 * 36, 36, 36),
+                        id,
+                        "",
+                    );
                 }
             } else if !self.full || u.cursor.1 > h - 85 {
                 overlay(c, Rect(18, h - 63, 86, 46), 12, 0, 165);
@@ -981,6 +1000,14 @@ fn controls_and_navigation() {
     assert_eq!(v.pan, (0, 0));
     assert_eq!(v.zoom, 0.);
     v.action(&mut u, "info").unwrap();
+    u.width = 320;
+    u.height = 260;
+    ui::draw(&mut v, &u);
+    for key in ["prev", "next", "zoom-in", "zoom"] {
+        let r = v.controls.0.iter().find(|(_, id)| *id == key).unwrap().0;
+        assert_eq!(v.controls.hit(r.mid()), Some(key));
+    }
+    u = ui::window();
     v.action(&mut u, "right").unwrap();
     assert_eq!(v.img().unwrap().dimensions(), (600, 900));
     v.action(&mut u, "100").unwrap();
@@ -1001,6 +1028,19 @@ fn controls_and_navigation() {
     {
         assert!(r.1 + r.3 <= u.height)
     }
+    u.width = 320;
+    u.height = 260;
+    for menu in ["", "menu", "edit", "zoom", "help", "layout"] {
+        v.menu = menu;
+        ui::draw(&mut v, &u);
+        for (r, id) in &v.controls.0 {
+            assert!(
+                r.0 >= 0 && r.1 >= 0 && r.0 + r.2 <= u.width && r.1 + r.3 <= u.height,
+                "{id}"
+            );
+        }
+    }
+    v.menu = "";
     v.action(&mut u, "full").unwrap();
     assert!(matches!(u.action, Action::Fullscreen(true)));
     assert_eq!(image::image_dimensions(&v.paths[1]).unwrap(), (900, 600));
