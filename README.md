@@ -4,6 +4,10 @@
 
 Visor local en Rust para Wayland. Usa el rasterizador de [zero-engine](zero-engine) y comparte controles con Vídeo Zero. La carga se ejecuta en un hilo de trabajo. Al recorrer una carpeta se omiten peticiones pendientes obsoletas. Se conserva una vista escalada de la región visible para repintar los controles.
 
+![Visor de Fotos Zero con controles de navegación y zoom](capturas/visor.png)
+
+![Herramientas de edición de Fotos Zero](capturas/editor.png)
+
 Para compilar se requieren Rust estable con Cargo, pkg-config, Glycin 2, GLib, GIO y Little CMS 2. El guardado de metadatos requiere Exiv2.
 
 ## Instalación
