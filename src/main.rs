@@ -7,9 +7,35 @@ mod scale;
 use files::*;
 use image::{DynamicImage, GenericImageView};
 use media_zero::*;
-use std::sync::mpsc;
+use std::{
+    collections::{HashMap, VecDeque},
+    os::{fd::AsRawFd, unix::net::UnixDatagram},
+    sync::{Arc, mpsc},
+};
+
 const BG_PHOTO: u32 = 0xff000000;
-type Loaded = (PathBuf, Result<Picture, String>, Option<Vec<PathBuf>>);
+const LRU_BUDGET_BYTES: usize = 384 * 1024 * 1024;
+const ANIM_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
+struct CachedPic {
+    frame: (Arc<DynamicImage>, Duration),
+    meta: Vec<(String, String)>,
+    bytes: usize,
+}
+
+enum LoadReq {
+    Primary { path: PathBuf, scan: bool },
+    Prefetch { path: PathBuf },
+}
+
+enum LoadResp {
+    Primary(PathBuf, Result<Picture, String>, Option<Vec<PathBuf>>),
+    Prefetched(PathBuf, Picture),
+    PickedFiles(Vec<PathBuf>),
+    Saved(PathBuf),
+    BgError(String),
+}
+
 struct Viewer {
     layout: print::Layout,
     edit: edit::Editor,
@@ -21,13 +47,25 @@ struct Viewer {
     paths: Vec<PathBuf>,
     index: usize,
     pic: Option<Picture>,
+    pic_path: Option<PathBuf>,
     frame: usize,
+    anim_paused: bool,
+    anim_bytes: usize,
+    anim_complete: bool,
     next: Instant,
-    sender: mpsc::Sender<(PathBuf, bool)>,
-    receiver: mpsc::Receiver<Loaded>,
+    sender: mpsc::Sender<LoadReq>,
+    receiver: mpsc::Receiver<LoadResp>,
+    bg_tx: mpsc::Sender<LoadResp>,
+    wake: UnixDatagram,
+    notify: UnixDatagram,
+    cache: HashMap<PathBuf, CachedPic>,
+    cache_order: VecDeque<PathBuf>,
+    cache_bytes: usize,
+    pending_drop: Option<Vec<PathBuf>>,
     busy: bool,
     menu: &'static str,
     full: bool,
+    last_wm_full: bool,
     info: bool,
     offset: usize,
     error: String,
@@ -38,6 +76,7 @@ struct Viewer {
     crop: Option<Rect>,
     scaler: scale::Scaler,
 }
+
 fn selection(r: Rect, b: Rect) -> Rect {
     let edge = |x: i32, w: i32, lo: i32, len: i32| {
         let a = x.min(x + w).clamp(lo, lo + len);
@@ -48,17 +87,80 @@ fn selection(r: Rect, b: Rect) -> Rect {
     let (y, h) = edge(r.1, r.3, b.1, b.3);
     Rect(x, y, w, h)
 }
+
+fn expand_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            out.extend(scan_dir(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn image_bytes(img: &DynamicImage) -> usize {
+    img.as_bytes().len()
+}
+
 impl Viewer {
     fn new(paths: Vec<PathBuf>) -> Self {
-        let (sender, rx) = mpsc::channel::<(PathBuf, bool)>();
-        let (tx, receiver) = mpsc::channel();
+        let (sender, rx) = mpsc::channel::<LoadReq>();
+        let (tx, receiver) = mpsc::channel::<LoadResp>();
+        let (wake, notify) = UnixDatagram::pair().unwrap();
+        let _ = wake.set_nonblocking(true);
+        let _ = notify.set_nonblocking(true);
+        let bg_tx = tx.clone();
+        let loader_tx = tx;
+        let loader_notify = notify.try_clone().unwrap();
         std::thread::spawn(move || {
-            while let Ok(request) = rx.recv() {
-                let (p, scan) = rx.try_iter().last().unwrap_or(request);
-                let data = load(&p).map_err(|e| e.to_string());
-                let list = scan.then(|| siblings(&p));
-                if tx.send((p, data, list)).is_err() {
-                    break;
+            while let Ok(first_req) = rx.recv() {
+                // Coalesce queued requests: prioritize the latest Primary request over Prefetch.
+                let mut primary: Option<(PathBuf, bool)> = None;
+                let mut prefetches: Vec<PathBuf> = Vec::new();
+                let mut handle_req = |req: LoadReq| match req {
+                    LoadReq::Primary { path, scan } => primary = Some((path, scan)),
+                    LoadReq::Prefetch { path } => {
+                        if !prefetches.contains(&path) {
+                            prefetches.push(path);
+                        }
+                    }
+                };
+                handle_req(first_req);
+                for r in rx.try_iter() {
+                    handle_req(r);
+                }
+                if let Some((p, scan)) = primary {
+                    let data = load_notifying(&p, loader_notify.try_clone().ok())
+                        .map_err(|e| e.to_string());
+                    let list = scan.then(|| siblings(&p));
+                    if loader_tx.send(LoadResp::Primary(p, data, list)).is_err() {
+                        break;
+                    }
+                    let _ = loader_notify.send(&[1]);
+                } else {
+                    for p in prefetches {
+                        // Stop prefetching immediately if a new Primary request arrives.
+                        if let Ok(next_req) = rx.try_recv() {
+                            if let LoadReq::Primary { path, scan } = next_req {
+                                let data = load_notifying(&path, loader_notify.try_clone().ok())
+                                    .map_err(|e| e.to_string());
+                                let list = scan.then(|| siblings(&path));
+                                let _ = loader_tx.send(LoadResp::Primary(path, data, list));
+                                let _ = loader_notify.send(&[1]);
+                            }
+                            break;
+                        }
+                        if let Ok(pic) = load(&p)
+                            && pic.stream.is_none()
+                        {
+                            if loader_tx.send(LoadResp::Prefetched(p, pic)).is_err() {
+                                return;
+                            }
+                            let _ = loader_notify.send(&[1]);
+                        }
+                    }
                 }
             }
         });
@@ -73,13 +175,25 @@ impl Viewer {
             paths: vec![],
             index: 0,
             pic: None,
+            pic_path: None,
             frame: 0,
+            anim_paused: false,
+            anim_bytes: 0,
+            anim_complete: false,
             next: Instant::now(),
             sender,
             receiver,
+            bg_tx,
+            wake,
+            notify,
+            cache: HashMap::new(),
+            cache_order: VecDeque::new(),
+            cache_bytes: 0,
+            pending_drop: None,
             busy: false,
             menu: "",
             full: false,
+            last_wm_full: false,
             info: false,
             offset: 0,
             error: String::new(),
@@ -93,30 +207,137 @@ impl Viewer {
         v.open(paths);
         v
     }
-    fn open(&mut self, paths: Vec<PathBuf>) {
-        if paths.is_empty() {
+
+    fn has_unsaved_edits(&self) -> bool {
+        !self.edit.undo.is_empty() || self.crop.is_some_and(|r| r.2 != 0 && r.3 != 0)
+    }
+
+    fn cache_put(&mut self, path: PathBuf, pic: Picture) {
+        if pic.stream.is_some() || pic.frames.is_empty() {
             return;
         }
-        self.paths = paths;
-        self.go(0, self.paths.len() == 1)
+        let bytes = image_bytes(&pic.frames[0].0);
+        if bytes > LRU_BUDGET_BYTES / 2 {
+            return;
+        }
+        if let Some(old) = self.cache.remove(&path) {
+            self.cache_bytes = self.cache_bytes.saturating_sub(old.bytes);
+            self.cache_order.retain(|p| p != &path);
+        }
+        while self.cache_bytes + bytes > LRU_BUDGET_BYTES {
+            let Some(evict) = self.cache_order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.cache.remove(&evict) {
+                self.cache_bytes = self.cache_bytes.saturating_sub(old.bytes);
+            }
+        }
+        self.cache_bytes += bytes;
+        self.cache_order.push_back(path.clone());
+        self.cache.insert(
+            path,
+            CachedPic {
+                frame: pic.frames[0].clone(),
+                meta: pic.meta,
+                bytes,
+            },
+        );
     }
+
+    fn cache_take(&mut self, path: &Path) -> Option<Picture> {
+        let entry = self.cache.remove(path)?;
+        self.cache_bytes = self.cache_bytes.saturating_sub(entry.bytes);
+        self.cache_order.retain(|p| p != path);
+        Some(Picture {
+            stream: None,
+            frames: vec![entry.frame],
+            meta: entry.meta,
+        })
+    }
+
+    fn schedule_prefetch(&self) {
+        let n = self.paths.len();
+        if n <= 1 {
+            return;
+        }
+        let next_i = (self.index + 1) % n;
+        let prev_i = (self.index + n - 1) % n;
+        for idx in [next_i, prev_i] {
+            if idx != self.index
+                && let Some(p) = self.paths.get(idx)
+                && !self.cache.contains_key(p)
+            {
+                let _ = self.sender.send(LoadReq::Prefetch { path: p.clone() });
+            }
+        }
+    }
+
+    fn open(&mut self, paths: Vec<PathBuf>) {
+        let expanded = expand_paths(paths);
+        if expanded.is_empty() {
+            return;
+        }
+        let single_file = expanded.len() == 1;
+        self.paths = expanded;
+        self.go(0, single_file)
+    }
+
     fn go(&mut self, i: usize, scan: bool) {
+        // Stash current still unedited picture into LRU cache under its ACTUAL loaded path
+        // (never under `self.paths[self.index]`, which may already point to a different file after remove()/open()!).
+        if !self.has_unsaved_edits()
+            && let Some(cur_path) = self.pic_path.clone()
+            && let Some(cur_pic) = self.pic.as_ref()
+            && cur_pic.stream.is_none()
+            && !cur_pic.frames.is_empty()
+        {
+            let clone_pic = Picture {
+                stream: None,
+                frames: vec![cur_pic.frames[0].clone()],
+                meta: cur_pic.meta.clone(),
+            };
+            self.cache_put(cur_path, clone_pic);
+        }
         self.edit = Default::default();
         self.index = i;
-        self.pic = None;
         self.drag = None;
         self.view = Rect::default();
         self.scaler.clear();
         self.menu = "";
         self.error.clear();
         self.frame = 0;
+        self.anim_paused = false;
+        self.anim_bytes = 0;
+        self.anim_complete = false;
         self.offset = 0;
         self.fit();
-        self.busy = self
-            .paths
-            .get(i)
-            .is_some_and(|p| self.sender.send((p.clone(), scan)).is_ok());
+
+        if let Some(target) = self.paths.get(i).cloned() {
+            if !scan
+                && let Some(cached) = self.cache_take(&target)
+            {
+                self.pic = Some(cached);
+                self.pic_path = Some(target);
+                self.busy = false;
+                self.schedule_prefetch();
+                return;
+            }
+            if scan {
+                // Force reload from disk on explicit reload/scan; invalidate stale cache entry.
+                let _ = self.cache_take(&target);
+            }
+            // Keep existing pic visible (no black flash!) while next image decodes.
+            self.busy = self
+                .sender
+                .send(LoadReq::Primary { path: target, scan })
+                .is_ok();
+        } else {
+            self.pic = None;
+            self.pic_path = None;
+            self.busy = false;
+        }
     }
+
     fn fit(&mut self) {
         self.zoom = 0.;
         self.pan = (0, 0);
@@ -125,7 +346,15 @@ impl Viewer {
         self.crop = None
     }
     fn img(&self) -> Option<&DynamicImage> {
-        self.pic.as_ref().map(|p| p.frames[self.frame].0.as_ref())
+        self.pic
+            .as_ref()
+            .and_then(|p| p.frames.get(self.frame))
+            .map(|f| f.0.as_ref())
+    }
+    fn is_animated(&self) -> bool {
+        self.pic
+            .as_ref()
+            .is_some_and(|p| p.stream.is_some() || p.frames.len() > 1)
     }
     fn anchor_zoom(&mut self, u: &Ui, previous: f64) {
         let (cx, cy) = self.view.mid();
@@ -148,8 +377,7 @@ impl Viewer {
         }
         let last = self.menu;
         self.menu = "";
-        if self.crop.is_some()
-            && (!self.edit.undo.is_empty() || self.crop.is_some_and(|r| r.2 != 0 && r.3 != 0))
+        if self.has_unsaved_edits()
             && matches!(
                 id,
                 "close" | "open" | "next" | "prev" | "last" | "first" | "cancel" | "reload"
@@ -176,8 +404,10 @@ impl Viewer {
                 let next = self.edit.pending.take().unwrap_or("cancel");
                 self.edit.undo.clear();
                 self.crop = None;
-                if next == "cancel" {
-                    self.go(self.index, false)
+                if let Some(dropped) = self.pending_drop.take() {
+                    self.open(dropped);
+                } else if next == "cancel" {
+                    self.go(self.index, true)
                 } else {
                     self.action(u, next)?
                 }
@@ -196,13 +426,18 @@ impl Viewer {
                 self.zoom = (percent as f64 / 100.).clamp(0.01, 32.);
                 self.pan = (0, 0)
             }
-
             "open" => {
-                if let Some(paths) = rfd::FileDialog::new()
-                    .add_filter("Imágenes", TYPES)
-                    .pick_files()
-                {
-                    self.open(paths)
+                let tx = self.bg_tx.clone();
+                if let Ok(notify) = self.notify.try_clone() {
+                    std::thread::spawn(move || {
+                        if let Some(paths) = rfd::FileDialog::new()
+                            .add_filter("Imágenes", TYPES)
+                            .pick_files()
+                        {
+                            let _ = tx.send(LoadResp::PickedFiles(paths));
+                            let _ = notify.send(&[1]);
+                        }
+                    });
                 }
             }
             "new" => new_window()?,
@@ -214,15 +449,53 @@ impl Viewer {
             "info" => {
                 self.info = !self.info;
             }
-            "folder" if n > 0 => reveal(&p)?,
+            "folder" if n > 0 => {
+                let target = p.clone();
+                std::thread::spawn(move || {
+                    let _ = reveal(&target);
+                });
+            }
             _ if self.pic.is_none() => {}
+            "anim-toggle" if self.is_animated() => {
+                self.anim_paused = !self.anim_paused;
+                if !self.anim_paused {
+                    self.next = Instant::now();
+                }
+            }
+            "anim-next" if self.is_animated() => {
+                self.anim_paused = true;
+                if let Some(pic) = &self.pic
+                    && pic.frames.len() > 1
+                {
+                    self.frame = (self.frame + 1) % pic.frames.len();
+                    self.scaler.clear();
+                }
+            }
+            "anim-prev" if self.is_animated() => {
+                self.anim_paused = true;
+                if let Some(pic) = &self.pic
+                    && pic.frames.len() > 1
+                {
+                    self.frame = (self.frame + pic.frames.len() - 1) % pic.frames.len();
+                    self.scaler.clear();
+                }
+            }
             "copy" | "copy-meta" => {
                 if let Some(i) = self.edit.selected
                     && let Some((_, value)) = self.pic.as_ref().unwrap().meta.get(i)
                 {
                     u.action = Action::Copy(value.clone())
                 } else {
-                    copy(self.img().unwrap())?
+                    let img = self.pic.as_ref().unwrap().frames[self.frame].0.clone();
+                    let tx = self.bg_tx.clone();
+                    if let Ok(notify) = self.notify.try_clone() {
+                        std::thread::spawn(move || {
+                            if let Err(e) = copy(&img) {
+                                let _ = tx.send(LoadResp::BgError(e.to_string()));
+                                let _ = notify.send(&[1]);
+                            }
+                        });
+                    }
                 }
             }
             "location" => {
@@ -250,7 +523,29 @@ impl Viewer {
                 let dim = self.img().unwrap().dimensions();
                 self.layout.change(id, dim)?
             }
-            "wall" | "print-go" | "other" => portal(id, &p, self.img().unwrap(), &self.layout)?,
+            "wall" | "print-go" | "other" => {
+                let img = self.pic.as_ref().unwrap().frames[self.frame].0.clone();
+                let layout = print::Layout {
+                    landscape: self.layout.landscape,
+                    inches: self.layout.inches,
+                    fill: self.layout.fill,
+                    horizontal: self.layout.horizontal,
+                    vertical: self.layout.vertical,
+                    margin: self.layout.margin,
+                    scale: self.layout.scale,
+                    edit: "",
+                    value: String::new(),
+                };
+                let tx = self.bg_tx.clone();
+                if let Ok(notify) = self.notify.try_clone() {
+                    std::thread::spawn(move || {
+                        if let Err(e) = portal(id, &p, &img, &layout) {
+                            let _ = tx.send(LoadResp::BgError(e.to_string()));
+                            let _ = notify.send(&[1]);
+                        }
+                    });
+                }
+            }
             "left" | "right" | "flip" | "vertical" | "apply" | "undo" => self.transform(id)?,
             "free" | "square" | "43" | "32" | "54" | "169" | "orientation" | "original" => {
                 self.ratio(id)
@@ -259,7 +554,7 @@ impl Viewer {
                 self.edit.strip_metadata = !self.edit.strip_metadata;
                 self.menu = "edit"
             }
-            "reset" => self.go(self.index, false),
+            "reset" => self.go(self.index, true),
             "save" => self.save(&p, false)?,
             "replace-now" if last == "replace" => self.save(&p, true)?,
             "crop" => {
@@ -295,10 +590,16 @@ impl Viewer {
         }
         Ok(())
     }
+
     fn image(&mut self, c: &mut Canvas, area: Rect) {
         let Some(pic) = &self.pic else { return };
-        let img = &pic.frames[self.frame].0;
+        let Some((img, _)) = pic.frames.get(self.frame) else {
+            return;
+        };
         let (w, h) = img.dimensions();
+        if w == 0 || h == 0 || area.2 <= 0 || area.3 <= 0 {
+            return;
+        }
         // A zero zoom follows the viewport, including after a resize or sidebar change.
         let minimum = (area.2 as f64 / w as f64).min(area.3 as f64 / h as f64);
         let scale = if self.zoom <= minimum {
@@ -337,6 +638,7 @@ impl Viewer {
         let src = Rect(r.0 - self.view.0, r.1 - self.view.1, r.2, r.3);
         let k = c.k;
         let Rect(x, y, rw, rh) = r.scale(k);
+        let animated_playing = (pic.stream.is_some() || pic.frames.len() > 1) && !self.anim_paused;
         self.scaler.draw(
             c,
             img,
@@ -347,10 +649,23 @@ impl Viewer {
             },
             x,
             y,
-            pic.stream.is_some(),
+            animated_playing,
         );
     }
+
+    fn popup_contains(&self, x: i32, y: i32) -> bool {
+        for (r, id) in self.controls.0.iter().rev() {
+            if r.has(x, y) {
+                return true;
+            }
+            if *id == "noop" {
+                break;
+            }
+        }
+        false
+    }
 }
+
 impl Media for Viewer {
     fn fullscreen(&self) -> bool {
         self.full
@@ -372,6 +687,7 @@ impl Media for Viewer {
         )
     }
 }
+
 impl App for Viewer {
     fn request_close(&mut self, u: &mut Ui) {
         let _ = self.action(u, "close");
@@ -408,7 +724,18 @@ impl App for Viewer {
         u.dirty();
     }
     fn drop_files(&mut self, u: &mut Ui, uris: String) {
-        self.open(uris.lines().filter_map(local).collect());
+        let paths: Vec<PathBuf> = uris.lines().filter_map(local).collect();
+        if paths.is_empty() {
+            return;
+        }
+        if self.has_unsaved_edits() {
+            self.pending_drop = Some(paths);
+            self.edit.pending = Some("open");
+            self.menu = "discard";
+            u.dirty();
+            return;
+        }
+        self.open(paths);
         u.dirty()
     }
     fn input(&mut self, u: &mut Ui, e: Input) {
@@ -427,7 +754,9 @@ impl App for Viewer {
             Input::Motion | Input::Button(..) | Input::Wheel(_) => self.overlay_timer.show(u),
             _ => {}
         }
-        if matches!(e, Input::Motion) && self.drag.is_none() && !self.full {
+        // Fix 1000 Hz redraw in fullscreen: early-return when hover target hasn't changed!
+        // (overlay_timer.show(u) already marked u.dirty() if controls transitioned hidden -> visible.)
+        if matches!(e, Input::Motion) && self.drag.is_none() {
             let hover = self.controls.hit(u.cursor);
             if hover == self.hover {
                 return;
@@ -477,15 +806,7 @@ impl App for Viewer {
             Input::Button(273, true) => "menu",
             Input::Button(272, true) => {
                 let hit = self.controls.hit(u.cursor);
-                if !self.menu.is_empty()
-                    && !self
-                        .controls
-                        .0
-                        .iter()
-                        .rev()
-                        .take_while(|(_, id)| *id != "noop")
-                        .any(|(r, _)| r.has(x, y))
-                {
+                if !self.menu.is_empty() && !self.popup_contains(x, y) {
                     self.menu = "";
                     return;
                 }
@@ -544,7 +865,9 @@ impl App for Viewer {
                     "+"
                 }
             }
-            Input::Key(k @ (103 | 105 | 106 | 108), _) if self.zoom > 0. && !u.ctrl() => {
+            Input::Key(k @ (103 | 105 | 106 | 108), _)
+                if self.zoom > 0. && !u.ctrl() && !u.alt() && !u.super_key() =>
+            {
                 match k {
                     103 => self.pan.1 += 48,
                     108 => self.pan.1 -= 48,
@@ -553,9 +876,24 @@ impl App for Viewer {
                 }
                 return;
             }
-            Input::Key(k, _) if self.menu == "layout" && !self.layout.edit.is_empty() && k != 1 => {
+            Input::Key(k, text)
+                if self.menu == "layout" && !self.layout.edit.is_empty() && k != 1 =>
+            {
+                if let Some(ch) = text.chars().next() {
+                    if ch.is_ascii_digit() {
+                        if self.layout.value.len() < 7 {
+                            self.layout.value.push(ch);
+                        }
+                        return;
+                    } else if matches!(ch, '.' | ',') {
+                        if !self.layout.value.contains('.') {
+                            self.layout.value.push('.');
+                        }
+                        return;
+                    }
+                }
                 match k {
-                    2..=11 => {
+                    2..=11 if text.is_empty() => {
                         if self.layout.value.len() < 7 {
                             self.layout
                                 .value
@@ -563,7 +901,7 @@ impl App for Viewer {
                         }
                         return;
                     }
-                    51 | 52 => {
+                    51 | 52 if text.is_empty() => {
                         if !self.layout.value.contains('.') {
                             self.layout.value.push('.')
                         }
@@ -573,81 +911,171 @@ impl App for Viewer {
                         self.layout.value.pop();
                         return;
                     }
-                    28 => "number-ok",
+                    28 | 96 => "number-ok",
                     _ => return,
                 }
             }
-            Input::Key(k, _) if self.menu == "custom" && k != 1 => match k {
-                2..=11 => {
+            Input::Key(k, text) if self.menu == "custom" && k != 1 => {
+                if let Some(ch) = text.chars().next().filter(|c| c.is_ascii_digit()) {
                     if self.edit.percent.len() < 4 {
-                        self.edit
-                            .percent
-                            .push(char::from_digit((k - 1) % 10, 10).unwrap())
+                        self.edit.percent.push(ch);
                     }
                     return;
                 }
-                14 => {
-                    self.edit.percent.pop();
+                match k {
+                    2..=11 if text.is_empty() => {
+                        if self.edit.percent.len() < 4 {
+                            self.edit
+                                .percent
+                                .push(char::from_digit((k - 1) % 10, 10).unwrap())
+                        }
+                        return;
+                    }
+                    14 => {
+                        self.edit.percent.pop();
+                        return;
+                    }
+                    28 | 96 => "zoom-go",
+                    _ => return,
+                }
+            }
+            Input::Key(k, text) if u.ctrl() && !u.alt() && !u.super_key() => {
+                let ch = text.chars().next().map(|c| c.to_ascii_lowercase());
+                let mapped = match k {
+                    105 => "prev",
+                    106 => "next",
+                    78 => "+",
+                    74 => "-",
+                    66 => "wall",
+                    _ => match ch {
+                        Some('z') if self.crop.is_some() || !self.edit.undo.is_empty() => "undo",
+                        Some('z') => "restore",
+                        Some('s') if u.shift() => "save",
+                        Some('s') => "replace",
+                        Some('1') => "100",
+                        Some('2') => "200",
+                        Some('3') => "300",
+                        Some('0') => "fit",
+                        Some('+') | Some('=') => "+",
+                        Some('-') | Some('_') => "-",
+                        Some('o') if u.shift() => "other",
+                        Some('o') => "open",
+                        Some('p') => "print",
+                        Some('n') => "new",
+                        Some('c') => "copy",
+                        Some('w') | Some('q') => "close",
+                        Some('?') | Some('/') => "help",
+                        Some('r') => "right",
+                        None => match k {
+                            44 if self.crop.is_some() || !self.edit.undo.is_empty() => "undo",
+                            44 => "restore",
+                            31 if u.shift() => "save",
+                            31 => "replace",
+                            2 => "100",
+                            3 => "200",
+                            4 => "300",
+                            13 => "+",
+                            12 => "-",
+                            11 => "fit",
+                            24 if u.shift() => "other",
+                            24 => "open",
+                            25 => "print",
+                            49 => "new",
+                            46 => "copy",
+                            17 | 16 => "close",
+                            53 => "help",
+                            19 => "right",
+                            _ => return,
+                        },
+                        _ => return,
+                    },
+                };
+                if u.repeat
+                    && matches!(
+                        mapped,
+                        "new" | "open" | "other" | "print" | "wall" | "save" | "replace" | "close" | "copy"
+                    )
+                {
                     return;
                 }
-                28 => "zoom-go",
-                _ => return,
-            },
-            Input::Key(k, _) if u.ctrl() => match k {
-                44 if self.crop.is_some() || !self.edit.undo.is_empty() => "undo",
-                44 => "restore",
-                31 if u.shift() => "save",
-                31 => "replace",
-                2 => "100",
-                3 => "200",
-                4 => "300",
-
-                105 => "prev",
-                106 => "next",
-                13 | 78 => "+",
-                12 | 74 => "-",
-                11 => "fit",
-                24 if u.shift() => "other",
-                24 => "open",
-                25 => "print",
-                49 => "new",
-                46 => "copy",
-                66 => "wall",
-                17 | 16 => "close",
-                53 => "help",
-                19 => "right",
-                _ => return,
-            },
-            Input::Key(k, _) => match k {
-                1 if !self.menu.is_empty() => "",
-                1 if self.crop.is_some() => "cancel",
-                1 if self.full => "full",
-                1 | 16 => "close",
-                87 | 33 => "full",
-                105 | 104 => "prev",
-                106 | 109 | 57 => "next",
-                102 => "first",
-                107 => "last",
-                23 => "info",
-                111 if u.shift() => "delete",
-                111 => "trash",
-                68 => "menu",
-                28 if self.crop.is_some() => "apply",
-                35 if self.crop.is_some() => "flip",
-                47 if self.crop.is_some() => "vertical",
-                3 => "200",
-                4 => "300",
-                59 => "help",
-                63 => "reload",
-                13 | 78 => "+",
-                12 | 74 => "-",
-                11 => "fit",
-                2 => "100",
-                19 if u.shift() => "left",
-                19 => "right",
-                18 => "crop",
-                _ => return,
-            },
+                mapped
+            }
+            Input::Key(k, text) if !u.alt() && !u.super_key() => {
+                let ch = text.chars().next().map(|c| c.to_ascii_lowercase());
+                let mapped = match k {
+                    1 if !self.menu.is_empty() => "",
+                    1 if self.crop.is_some() => "cancel",
+                    1 if self.full => "full",
+                    1 => "close",
+                    87 => "full",
+                    105 | 104 => "prev",
+                    106 | 109 => "next",
+                    57 => {
+                        if self.is_animated() {
+                            "anim-toggle"
+                        } else {
+                            "next"
+                        }
+                    }
+                    102 => "first",
+                    107 => "last",
+                    111 if u.shift() => "delete",
+                    111 => "trash",
+                    68 => "menu",
+                    28 | 96 if self.crop.is_some() => "apply",
+                    59 => "help",
+                    63 => "reload",
+                    78 => "+",
+                    74 => "-",
+                    _ => match ch {
+                        Some('q') => "close",
+                        Some('f') => "full",
+                        Some('i') => "info",
+                        Some('h') if self.crop.is_some() => "flip",
+                        Some('v') if self.crop.is_some() => "vertical",
+                        Some('2') => "200",
+                        Some('3') => "300",
+                        Some('1') => "100",
+                        Some('0') => "fit",
+                        Some('+') | Some('=') => "+",
+                        Some('-') | Some('_') => "-",
+                        Some('r') if u.shift() => "left",
+                        Some('r') => "right",
+                        Some('e') => "crop",
+                        Some('.') => "anim-next",
+                        Some(',') => "anim-prev",
+                        None => match k {
+                            16 => "close",
+                            33 => "full",
+                            23 => "info",
+                            35 if self.crop.is_some() => "flip",
+                            47 if self.crop.is_some() => "vertical",
+                            3 => "200",
+                            4 => "300",
+                            2 => "100",
+                            11 => "fit",
+                            13 => "+",
+                            12 => "-",
+                            19 if u.shift() => "left",
+                            19 => "right",
+                            18 => "crop",
+                            52 => "anim-next",
+                            51 => "anim-prev",
+                            _ => return,
+                        },
+                        _ => return,
+                    },
+                };
+                if u.repeat
+                    && matches!(
+                        mapped,
+                        "close" | "full" | "info" | "trash" | "delete" | "menu" | "help" | "reload" | "crop" | "anim-toggle"
+                    )
+                {
+                    return;
+                }
+                mapped
+            }
             _ => return,
         };
         if id != "technical" && id != "menu" {
@@ -657,7 +1085,13 @@ impl App for Viewer {
             self.error = e.to_string()
         }
     }
+
     fn tick(&mut self, u: &mut Ui, now: Instant, fds: &mut Vec<libc::pollfd>) -> Instant {
+        if u.fullscreen != self.last_wm_full {
+            self.last_wm_full = u.fullscreen;
+            self.full = u.fullscreen;
+            u.dirty();
+        }
         let mut deadline = now + Duration::from_secs(3600);
         if self.drag.is_none() {
             deadline = self.overlay_timer.tick(u, now, deadline);
@@ -667,53 +1101,124 @@ impl App for Viewer {
             }
         }
         self.scaler.poll(u, fds);
-        while let Ok((path, data, list)) = self.receiver.try_recv() {
-            if self.paths.get(self.index) != Some(&path) {
-                continue;
-            }
-            self.busy = false;
-            if let Some(v) = list {
-                self.index = v.iter().position(|p| p == &path).unwrap_or(0);
-                self.paths = v
-            }
-            match data {
-                Ok(p) => {
-                    self.next = now + p.frames[0].1;
-                    self.pic = Some(p)
+        fds.push(libc::pollfd {
+            fd: self.wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let mut drained = [0u8; 64];
+        while self.wake.recv(&mut drained).is_ok() {}
+
+        while let Ok(resp) = self.receiver.try_recv() {
+            match resp {
+                LoadResp::Primary(path, data, list) => {
+                    if self.paths.get(self.index) != Some(&path) {
+                        continue;
+                    }
+                    self.busy = false;
+                    if let Some(v) = list {
+                        self.index = v.iter().position(|p| p == &path).unwrap_or(0);
+                        self.paths = v
+                    }
+                    match data {
+                        Ok(p) => {
+                            self.next = now + p.frames[0].1;
+                            self.frame = 0;
+                            self.anim_bytes = image_bytes(&p.frames[0].0);
+                            self.anim_complete = p.stream.is_none();
+                            self.pic = Some(p);
+                            self.pic_path = Some(path);
+                            self.schedule_prefetch();
+                        }
+                        Err(e) => {
+                            self.pic = None;
+                            self.pic_path = None;
+                            self.error = e;
+                        }
+                    }
+                    u.dirty()
                 }
-                Err(e) => self.error = e,
+                LoadResp::Prefetched(path, pic) => {
+                    if self.paths.get(self.index) != Some(&path) {
+                        self.cache_put(path, pic);
+                    }
+                }
+                LoadResp::PickedFiles(paths) => {
+                    self.open(paths);
+                    u.dirty();
+                }
+                LoadResp::Saved(target) => {
+                    let _ = self.cache_take(&target);
+                    self.pic_path = None;
+                    self.open(vec![target]);
+                    u.dirty();
+                }
+                LoadResp::BgError(e) => {
+                    self.error = e;
+                    u.dirty();
+                }
             }
-            u.dirty()
         }
-        if self.busy {
-            return now + Duration::from_millis(4);
-        }
+
         if let Some(p) = &mut self.pic
-            && let Some(stream) = &p.stream
             && self.crop.is_none()
+            && !self.anim_paused
+            && (p.stream.is_some() || p.frames.len() > 1)
         {
             if now < self.next {
                 return deadline.min(self.next);
             }
-            match stream.try_recv() {
-                Ok(Ok(frame)) => {
-                    self.next = now + frame.1.max(Duration::from_millis(10));
-                    p.frames[0] = frame;
-                    self.scaler.clear();
-                    u.dirty();
-                    return deadline.min(self.next);
+            if let Some(stream) = &p.stream {
+                match stream.try_recv() {
+                    Ok(Ok((raw_img, delay))) => {
+                        let transformed = if !self.edit.anim_dihedral.is_identity() {
+                            Arc::new(self.edit.apply_anim_transform((*raw_img).clone()))
+                        } else {
+                            raw_img
+                        };
+                        let frame_bytes = image_bytes(&transformed);
+                        let step = delay.max(Duration::from_millis(10));
+                        self.next = now + step;
+                        if self.anim_bytes + frame_bytes <= ANIM_CACHE_BUDGET_BYTES {
+                            p.frames.push((transformed, step));
+                            self.anim_bytes += frame_bytes;
+                            self.frame = p.frames.len() - 1;
+                        } else {
+                            p.frames.truncate(1);
+                            p.frames[0] = (transformed, step);
+                            self.frame = 0;
+                        }
+                        self.scaler.clear();
+                        u.dirty();
+                        return deadline.min(self.next);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        // Event-driven wakeup via self.wake; no busy spin needed.
+                        return deadline;
+                    }
+                    Ok(Err(e)) => {
+                        self.error = e;
+                        p.stream = None;
+                        u.dirty()
+                    }
+                    Err(_) => {
+                        p.stream = None;
+                        self.anim_complete = true;
+                    }
                 }
-                Err(mpsc::TryRecvError::Empty) => return now + Duration::from_millis(4),
-                Ok(Err(e)) => {
-                    self.error = e;
-                    p.stream = None;
-                    u.dirty()
-                }
-                Err(_) => p.stream = None,
+            } else if p.frames.len() > 1 {
+                // Zero-CPU playback from cached animation frames!
+                self.frame = (self.frame + 1) % p.frames.len();
+                let step = p.frames[self.frame].1.max(Duration::from_millis(10));
+                self.next = now + step;
+                self.scaler.clear();
+                u.dirty();
+                return deadline.min(self.next);
             }
         }
         deadline
     }
+
     fn draw(&mut self, u: &Ui, c: &mut Canvas, _: usize, _: bool) {
         let (w, h) = (c.w, c.h);
         let width = w - if self.info && self.pic.is_some() {
@@ -837,7 +1342,7 @@ impl App for Viewer {
         if self.menu == "layout"
             && let Some(pic) = &self.pic
         {
-            self.layout.menu(b, u, c, pic.frames[0].0.dimensions());
+            self.layout.menu(b, u, c, pic.frames[self.frame].0.dimensions());
             return;
         }
         let custom = format!("Zoom · {} % |Intro", self.edit.percent);
@@ -919,6 +1424,7 @@ impl App for Viewer {
                 ("", "Recortar con el ratón|E"),
                 ("", "Ampliar / reducir|+  −"),
                 ("", "Ajustar / tamaño real|0  1"),
+                ("", "Animación: pausa / paso|Esp  , ."),
                 ("", "Pantalla completa|F11"),
                 ("", "Recargar|F5"),
                 ("", "Cerrar ayuda|Esc"),
@@ -947,6 +1453,7 @@ impl App for Viewer {
         }
     }
 }
+
 fn main() -> Fallible {
     launch(
         Viewer::new(args()),
@@ -955,6 +1462,7 @@ fn main() -> Fallible {
         (868, 720),
     )
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -971,7 +1479,8 @@ mod tests {
         let p = d.path().join("á.png");
         DynamicImage::new_rgba8(30, 20).save(&p).unwrap();
         std::fs::write(d.path().join("ignore.txt"), b"x").unwrap();
-        assert_eq!(siblings(&p), [p.clone()]);
+        std::fs::write(d.path().join(".hidden.png"), b"x").unwrap();
+        assert_eq!(siblings(&p), std::slice::from_ref(&p));
         assert_eq!(load(&p).unwrap().frames[0].0.dimensions(), (30, 20));
         std::fs::write(&p, b"!").unwrap();
         assert!(load(&p).is_err())
@@ -981,6 +1490,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../tests/ui.rs"]
 mod ui;
+
 #[test]
 fn controls_and_navigation() {
     let dir = tempfile::tempdir().unwrap();
@@ -1117,10 +1627,102 @@ fn controls_and_navigation() {
 }
 
 #[test]
+fn fotos_regressions_and_lru_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["img_2.png", "img_10.png"] {
+        image::RgbaImage::from_pixel(400, 300, image::Rgba([200, 100, 50, 128]))
+            .save(dir.path().join(file))
+            .unwrap();
+    }
+    // Natural ordering: img_2.png before img_10.png
+    let list = siblings(&dir.path().join("img_10.png"));
+    assert_eq!(title(&list[0]), "img_2.png");
+    assert_eq!(title(&list[1]), "img_10.png");
+
+    let mut v = Viewer::new(vec![dir.path().to_path_buf()]);
+    let mut u = ui::window();
+    let start = Instant::now();
+    while v.busy {
+        v.tick(&mut u, Instant::now(), &mut vec![]);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(v.paths.len(), 2);
+    // Rotating outside crop mode marks unsaved edits and triggers discard prompt on close!
+    v.action(&mut u, "right").unwrap();
+    assert!(v.has_unsaved_edits());
+    v.action(&mut u, "close").unwrap();
+    assert!(!u.quit);
+    assert_eq!(v.menu, "discard");
+    // Fullscreen hover early-return does NOT trigger redundant redraws!
+    v.menu = "";
+    v.full = true;
+    v.overlay_timer.show(&mut u);
+    u.cursor = (200, 200);
+    v.input(&mut u, Input::Motion);
+    u.redraw = false;
+    u.cursor = (201, 200);
+    v.input(&mut u, Input::Motion);
+    assert!(!u.redraw);
+
+    // Regression: deleting photo A when [A, B] are open must display B (NEVER poison cache with A!).
+    let dir2 = tempfile::tempdir().unwrap();
+    let a = dir2.path().join("a.png");
+    let b = dir2.path().join("b.png");
+    image::RgbImage::from_pixel(32, 32, image::Rgb([255, 0, 0]))
+        .save(&a)
+        .unwrap();
+    image::RgbImage::from_pixel(32, 32, image::Rgb([0, 0, 255]))
+        .save(&b)
+        .unwrap();
+    let mut v2 = Viewer::new(vec![a.clone(), b.clone()]);
+    let wait_load = |viewer: &mut Viewer, u: &mut Ui| {
+        let s = Instant::now();
+        while viewer.busy {
+            viewer.tick(u, Instant::now(), &mut vec![]);
+            assert!(s.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait_load(&mut v2, &mut u);
+    assert_eq!(v2.img().unwrap().to_rgb8().get_pixel(0, 0).0, [255, 0, 0]);
+    v2.remove(&a, true).unwrap();
+    wait_load(&mut v2, &mut u);
+    assert_eq!(v2.paths, vec![b.clone()]);
+    assert_eq!(
+        v2.img().unwrap().to_rgb8().get_pixel(0, 0).0,
+        [0, 0, 255],
+        "after deleting red A, blue B must be displayed (not poisoned red A from LRU cache!)"
+    );
+
+    // Regression: exact D4 dihedral composition for non-commutative sequences (flipH then rotate90)
+    let mut asym = image::RgbImage::new(3, 2);
+    for y in 0..2 {
+        for x in 0..3 {
+            asym.put_pixel(x, y, image::Rgb([(x * 50) as u8, (y * 100) as u8, 42]));
+        }
+    }
+    let base = DynamicImage::ImageRgb8(asym);
+    let mut d = edit::Dihedral::default();
+    d.compose_fliph();
+    d.compose_right();
+    assert_eq!(
+        d.apply(base.clone()).to_rgb8(),
+        base.fliph().rotate90().to_rgb8()
+    );
+    d.compose_flipv();
+    d.compose_left();
+    assert_eq!(
+        d.apply(base.clone()).to_rgb8(),
+        base.fliph().rotate90().flipv().rotate270().to_rgb8()
+    );
+}
+
+#[test]
 #[ignore = "benchmark de redimensionado en modo release"]
 fn resize_24mp() {
     let mut img = image::RgbImage::new(6000, 4000);
-    for (i, v) in img.as_mut().iter_mut().enumerate() {
+    for (i, v) in img.as_flat_samples_mut().samples.iter_mut().enumerate() {
         *v = (i ^ (i >> 12)) as u8;
     }
     let mut v = Viewer::new(vec![]);

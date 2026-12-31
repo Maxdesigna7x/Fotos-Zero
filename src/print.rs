@@ -1,5 +1,6 @@
 use ashpd::desktop::print::{Orientation, PageSetup};
 use media_zero::*;
+
 #[derive(Default)]
 pub struct Layout {
     pub landscape: bool,
@@ -12,6 +13,7 @@ pub struct Layout {
     pub edit: &'static str,
     pub value: String,
 }
+
 impl Layout {
     pub fn new() -> Self {
         Self {
@@ -34,7 +36,12 @@ impl Layout {
             .set_margin_top(self.margin[2])
             .set_margin_bottom(self.margin[3])
     }
-    pub fn geometry(&self, setup: &PageSetup, (iw, ih): (u32, u32)) -> Fallible<[f32; 6]> {
+    /// Returns `[page_w, page_h, img_w, img_h, img_x, img_y, clip_x, clip_y, clip_w, clip_h]` in PDF points.
+    pub fn geometry_with_clip(
+        &self,
+        setup: &PageSetup,
+        (iw, ih): (u32, u32),
+    ) -> Fallible<[f32; 10]> {
         let (mut w, mut h) = (setup.width.unwrap_or(210.), setup.height.unwrap_or(297.));
         if matches!(
             setup.orientation.unwrap_or(if self.landscape {
@@ -47,7 +54,10 @@ impl Layout {
         {
             std::mem::swap(&mut w, &mut h)
         }
-        let [l, r, t, b] = self.margin;
+        let l = setup.margin_left.unwrap_or(self.margin[0]);
+        let r = setup.margin_right.unwrap_or(self.margin[1]);
+        let t = setup.margin_top.unwrap_or(self.margin[2]);
+        let b = setup.margin_bottom.unwrap_or(self.margin[3]);
         let (x, y) = (w - l - r, h - t - b);
         if x <= 0. || y <= 0. {
             return Err("Los márgenes exceden el papel".into());
@@ -62,8 +72,16 @@ impl Layout {
             d,
             l + (x - a) * self.horizontal as f64 / 2.,
             b + (y - d) * (2 - self.vertical) as f64 / 2.,
+            l,
+            b,
+            x,
+            y,
         ]
         .map(|v| (v * 72. / 25.4) as f32))
+    }
+    pub fn geometry(&self, setup: &PageSetup, dim: (u32, u32)) -> Fallible<[f32; 6]> {
+        let g = self.geometry_with_clip(setup, dim)?;
+        Ok([g[0], g[1], g[2], g[3], g[4], g[5]])
     }
     fn factor(&self) -> f64 {
         if self.inches { 25.4 } else { 10. }
@@ -168,6 +186,7 @@ impl Layout {
         b.menu(u, c, c.w - 312, 60 + 34 * choices.len() as i32, &choices)
     }
 }
+
 #[test]
 fn margins() {
     let mut layout = Layout::new();

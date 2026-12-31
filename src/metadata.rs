@@ -33,8 +33,14 @@ fn convert(img: &mut DynamicImage, from: &Profile, to: &Profile) -> Fallible {
     } else {
         PixelFormat::RGBA_8
     };
-    let converter: Transform<u8, u8> =
-        Transform::new(from, fmt, to, fmt, Intent::RelativeColorimetric)?;
+    let converter: Transform<u8, u8> = Transform::new_flags(
+        from,
+        fmt,
+        to,
+        fmt,
+        Intent::RelativeColorimetric,
+        lcms2::Flags::BLACKPOINT_COMPENSATION,
+    )?;
     match img {
         DynamicImage::ImageRgb8(buf) => converter.transform_in_place(buf.as_mut()),
         DynamicImage::ImageRgba8(buf) => converter.transform_in_place(buf.as_mut()),
@@ -140,7 +146,7 @@ impl Metadata {
                 .arg(format!("-Mset Exif.Photo.PixelYDimension Long {h}"));
             let xmp = exiv(Command::new("exiv2").arg("-px").arg(&tags))?;
             if !xmp.is_empty() {
-                update.arg("-Mset Xmp.tiff.Orientation 1");
+                update.args(["-M", "set Xmp.tiff.Orientation 1"]);
                 for (key, n) in [
                     ("tiff.ImageWidth", w),
                     ("tiff.ImageLength", h),

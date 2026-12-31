@@ -184,7 +184,10 @@ impl Controls {
         bottom: i32,
         rows: &[(&'static str, &str)],
     ) {
-        let h = 34.min((c.h - 20) / rows.len() as i32);
+        if rows.is_empty() {
+            return;
+        }
+        let h = 34.min(((c.h - 20) / rows.len() as i32).max(16));
         let y = (bottom.min(c.h - 4) - h * rows.len() as i32 - 12).max(4);
         let width = 302.min(c.w - 8);
         let x = x.clamp(4, c.w - width - 4);
@@ -253,7 +256,10 @@ pub fn remember(key: &str, value: bool) {
         && let Some(dir) = p.parent()
         && std::fs::create_dir_all(dir).is_ok()
     {
-        let _ = std::fs::write(p, if value { "1" } else { "0" });
+        let tmp = dir.join(format!(".{key}.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, if value { "1" } else { "0" }).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
     }
 }
 pub fn new_window() -> Fallible {
@@ -263,6 +269,7 @@ pub fn new_window() -> Fallible {
 }
 pub fn reveal(p: &Path) -> Fallible {
     if let Ok(uri) = Url::from_file_path(p) {
+        let safe_uri = uri.as_str().replace('\'', "%27");
         let status = Command::new("gdbus")
             .args([
                 "call",
@@ -274,7 +281,7 @@ pub fn reveal(p: &Path) -> Fallible {
                 "--method",
                 "org.freedesktop.FileManager1.ShowItems",
             ])
-            .arg(format!("['{uri}']"))
+            .arg(format!("['{safe_uri}']"))
             .arg("")
             .output();
         if status.is_ok_and(|s| s.status.success()) {
